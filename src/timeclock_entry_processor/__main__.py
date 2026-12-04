@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 from rich.console import Console
 
-environ["TYPER_USE_RICH "] = "0"
+environ["TYPER_USE_RICH"] = "0"
 
 RICH_CONSOLE = Console(
   width=None if platform == "win32" else 165,
