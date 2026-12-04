@@ -26,6 +26,7 @@ import pickle
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import date, time, timedelta
+from enum import StrEnum
 from json import dump
 from logging import getLogger
 from multiprocessing import Queue
@@ -162,8 +163,13 @@ EXPECTED_HEADERS = [
 ]
 
 
-def load_and_parse_data(csv_path: Path) -> DataFrame:
-  """Load CSV and parse datetime columns."""
+def load_and_parse_data(csv_path: Path) -> tuple[DataFrame, list[RejectedEntry]]:
+  """Load the report CSV, parse its columns, and set aside entries whose times or hours can't be right.
+
+  An entry is set aside when its Out Time is before its In Time or its hours are negative. Weeks are
+  grouped by In Time, so such an entry would otherwise land in the wrong week, or in one
+  ScheduledReportAggregator has no sheet tab for.
+  """
   df = read_csv(
     csv_path,
     header=0,
@@ -181,16 +187,15 @@ def load_and_parse_data(csv_path: Path) -> DataFrame:
   # Filter out summary rows (Grand Totals, empty rows)
   df = df[df["Employee Name"].notna() & (df["Employee Name"] != "")]
 
+  # The report's own text, so a set-aside entry is reported exactly as the timeclock system shows it.
+  raw = df[["In Time", "Out Time", "Time Worked"]].fillna("")
+
   # Parse datetime columns
   df["In Time"] = to_datetime(df["In Time"], format="%m/%d/%Y %I:%M %p")
 
-  # Handle missing Out Time - set to 9 PM on the same day (vectorized)
+  # Missing Out Time ("N/A") becomes NaT here and is filled with a default further down
   df["Out Time"] = df["Out Time"].replace("N/A", None)
   df["Out Time"] = to_datetime(df["Out Time"], format="%m/%d/%Y %I:%M %p", errors="coerce")
-
-  # For missing Out Time, set to 9 PM on the In Time date (vectorized)
-  mask = df["Out Time"].isna()
-  df.loc[mask, "Out Time"] = df.loc[mask, "In Time"].dt.floor("D") + timedelta(hours=DEFAULT_OUT_TIME.hour)
 
   # Parse "Time Worked" column to float (fully vectorized via to_numeric)
   df["Hours Worked"] = to_numeric(
@@ -206,7 +211,32 @@ def load_and_parse_data(csv_path: Path) -> DataFrame:
   df["Store Number"] = df["Store"].astype(str).str.split(" - ").str[0].str.strip().str.zfill(3)
   df["Store Number"] = df["Store Number"].where(df["Store"].notna() & df["Store"].astype(str).str.contains(" - "), "Unknown")
 
-  return df
+  # Checked before the missing-Out fill below: a 9 PM default would read as Out-before-In for a late clock-in.
+  checks = {
+    RejectReason.OUT_BEFORE_IN: df["Out Time"] < df["In Time"],  # NaT compares False
+    RejectReason.NEGATIVE_HOURS: df["Hours Worked"] < 0,
+  }
+  failed = DataFrame(checks)
+  is_rejected = failed.any(axis=1)
+
+  rejected = [
+    RejectedEntry(
+      store_number=None if row["Store Number"] == "Unknown" else int(row["Store Number"]),
+      employee=row["Employee Name"],
+      in_time=str(raw.at[idx, "In Time"]),
+      out_time=str(raw.at[idx, "Out Time"]),
+      time_worked=str(raw.at[idx, "Time Worked"]),
+      reasons=[reason for reason in checks if failed.at[idx, reason]],
+    )
+    for idx, row in df[is_rejected].iterrows()
+  ]
+  df = df[~is_rejected]
+
+  # For missing Out Time, set to 9 PM on the In Time date (vectorized)
+  mask = df["Out Time"].isna()
+  df.loc[mask, "Out Time"] = df.loc[mask, "In Time"].dt.floor("D") + timedelta(hours=DEFAULT_OUT_TIME.hour)
+
+  return df, rejected
 
 
 def group_by_weeks(df: DataFrame) -> dict[tuple[date, date], DataFrame]:
@@ -257,6 +287,31 @@ class ManifestEntry(TypedDict):
 
   csv: Path
   pdf: Path
+
+
+class RejectReason(StrEnum):
+  """Why an entry was set aside; the values are written to the manifest and shown to people as-is."""
+
+  OUT_BEFORE_IN = "Out Time is before In Time"
+  NEGATIVE_HOURS = "Negative hours worked"
+
+
+class RejectedEntry(TypedDict):
+  """An entry left out of every week's CSV and PDF, with the report's own text for its times."""
+
+  store_number: int | None
+  employee: str
+  in_time: str
+  out_time: str
+  time_worked: str
+  reasons: list[RejectReason]
+
+
+class Manifest(TypedDict):
+  """The manifest file's shape: output paths per store and week ending, plus the entries set aside."""
+
+  stores: dict[int, dict[str, ManifestEntry]]
+  rejected_entries: list[RejectedEntry]
 
 
 def process_store_data(
@@ -330,6 +385,7 @@ def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path
   """Fan every store out to the thread pool, every store-week to the process pool, then write the manifest.
 
   Exits non-zero via `_report_failures_and_exit` before the manifest is written if any PDF task failed.
+  Entries `load_and_parse_data` sets aside go in no week's output, only in the manifest's `rejected_entries`.
   """
   _register_shutdown_policy()
 
@@ -342,8 +398,18 @@ def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path
   # Create a dictionary mapping employee ID to group for O(1) lookups (instead of DataFrame filtering)
   employee_id_to_group: dict[str, str] = dict(zip(employee_info["id"], employee_info["group"], strict=False))
 
-  df = load_and_parse_data(input_path)
+  df, rejected = load_and_parse_data(input_path)
   logger.info("Total entries loaded: %d\nOverall date range: %s to %s", len(df), df["Date"].min(), df["Date"].max())
+  for entry in rejected:
+    logger.warning(
+      "Set aside entry for store %s, %s: In %s, Out %s, Time Worked %s (%s)",
+      entry["store_number"],
+      entry["employee"],
+      entry["in_time"],
+      entry["out_time"],
+      entry["time_worked"],
+      "; ".join(entry["reasons"]),
+    )
 
   # Initialize reusable TimelinePDF class pickle
   initial = TimelinePDF(font_input_folder)
@@ -352,10 +418,7 @@ def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path
   # Group by store
   stores = df.groupby("Store Number")
 
-  manifest = None
-
-  if manifest_file is not None:
-    manifest = {}
+  manifest = Manifest(stores={}, rejected_entries=rejected) if manifest_file is not None else None
 
   failures: list[tuple[int, date, BaseException]] = []
   future_to_week: dict[Future[None], tuple[int, date]] = {}
@@ -375,7 +438,7 @@ def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path
         store_df,
         employee_id_to_group,
         output_folder,
-        manifest,
+        manifest["stores"] if manifest is not None else None,
       )
       for store_number, store_df in stores
     ]
@@ -401,9 +464,7 @@ def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path
   if failures:
     _report_failures_and_exit(failures, total=len(future_to_week))
 
-  if manifest:
-    if manifest_file is None:
-      # Not an assert: this guard must survive python -O.
-      raise RuntimeError("manifest was populated but no manifest file path was provided")
+  # Written even with no stores left: the consumer still needs `rejected_entries`.
+  if manifest_file is not None and manifest is not None:
     with manifest_file.open("w") as f:
       dump(manifest, f, indent=2, default=str)
