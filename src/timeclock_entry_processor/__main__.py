@@ -1,6 +1,8 @@
 """Typer CLI entry point; connects to the parent's log queue when launched as a subprocess."""
 
 # Standard library imports
+from calendar import SUNDAY
+from datetime import datetime  # noqa: TC003 -- typer reads cli()'s annotations at runtime to parse --week-ending
 from multiprocessing import Queue
 from multiprocessing.managers import BaseManager
 from os import environ
@@ -45,8 +47,14 @@ def cli(
   manifest_file: Annotated[Path | None, typer.Argument()] = None,
   output_folder: Annotated[Path, typer.Argument()] = CWD / "timeclock_entry_processor_output",
   logging_queue_authkey: Annotated[str | None, typer.Argument()] = None,
+  week_ending: Annotated[
+    datetime | None,
+    typer.Option(formats=["%Y-%m-%d"], help="Sunday ending the report's week; entries clocked in outside it are set aside."),
+  ] = None,
 ):
   """Generate per-store-week timeline PDFs from `csv_file`, optionally writing a manifest of outputs."""
+  if week_ending is not None and week_ending.weekday() != SUNDAY:
+    raise typer.BadParameter("must be a Sunday: weeks run Monday through Sunday", param_hint="'--week-ending'")
   if not csv_file.exists():
     RICH_CONSOLE.print(f"[red]Error: File '{csv_file}' does not exist.[/red]")
     raise typer.Exit(code=1)
@@ -68,7 +76,7 @@ def cli(
   # First party imports
   from timeclock_entry_processor import main
 
-  main(mp_queue, csv_file, output_folder, manifest_file)
+  main(mp_queue, csv_file, output_folder, manifest_file, week_ending.date() if week_ending is not None else None)
 
 
 if __name__ == "__main__":

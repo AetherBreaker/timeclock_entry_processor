@@ -36,7 +36,7 @@ from traceback import format_exception
 from typing import TYPE_CHECKING, NoReturn, TypedDict
 
 # Third party imports
-from pandas import DataFrame, concat, read_csv, to_datetime, to_numeric
+from pandas import DataFrame, Timestamp, concat, read_csv, to_datetime, to_numeric
 
 # First party imports
 from aeth_ext.rich.progress import Progress
@@ -163,12 +163,12 @@ EXPECTED_HEADERS = [
 ]
 
 
-def load_and_parse_data(csv_path: Path) -> tuple[DataFrame, list[RejectedEntry]]:
+def load_and_parse_data(csv_path: Path, week_ending: date | None = None) -> tuple[DataFrame, list[RejectedEntry]]:
   """Load the report CSV, parse its columns, and set aside entries whose times or hours can't be right.
 
-  An entry is set aside when its Out Time is before its In Time or its hours are negative. Weeks are
-  grouped by In Time, so such an entry would otherwise land in the wrong week, or in one
-  ScheduledReportAggregator has no sheet tab for.
+  An entry is set aside when its Out Time is before its In Time, its hours are negative, or (given
+  `week_ending`) its In Time is outside that Monday-Sunday week. Weeks are grouped by In Time, so such an
+  entry would otherwise land in the wrong week, or in one ScheduledReportAggregator has no sheet tab for.
   """
   df = read_csv(
     csv_path,
@@ -216,6 +216,9 @@ def load_and_parse_data(csv_path: Path) -> tuple[DataFrame, list[RejectedEntry]]
     RejectReason.OUT_BEFORE_IN: df["Out Time"] < df["In Time"],  # NaT compares False
     RejectReason.NEGATIVE_HOURS: df["Hours Worked"] < 0,
   }
+  if week_ending is not None:
+    week_start = Timestamp(week_ending - timedelta(days=6))
+    checks[RejectReason.OUTSIDE_WEEK] = (df["In Time"] < week_start) | (df["In Time"] >= week_start + timedelta(days=7))
   failed = DataFrame(checks)
   is_rejected = failed.any(axis=1)
 
@@ -294,6 +297,7 @@ class RejectReason(StrEnum):
 
   OUT_BEFORE_IN = "Out Time is before In Time"
   NEGATIVE_HOURS = "Negative hours worked"
+  OUTSIDE_WEEK = "In Time is outside the report's week"
 
 
 class RejectedEntry(TypedDict):
@@ -381,7 +385,13 @@ def _report_failures_and_exit(failures: list[tuple[int, date, BaseException]], t
   raise SystemExit(1)
 
 
-def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path, manifest_file: Path | None) -> None:
+def main(
+  mp_queue: Queue[TaggedLogRecord],
+  input_path: Path,
+  output_folder: Path,
+  manifest_file: Path | None,
+  week_ending: date | None = None,
+) -> None:
   """Fan every store out to the thread pool, every store-week to the process pool, then write the manifest.
 
   Exits non-zero via `_report_failures_and_exit` before the manifest is written if any PDF task failed.
@@ -398,7 +408,7 @@ def main(mp_queue: Queue[TaggedLogRecord], input_path: Path, output_folder: Path
   # Create a dictionary mapping employee ID to group for O(1) lookups (instead of DataFrame filtering)
   employee_id_to_group: dict[str, str] = dict(zip(employee_info["id"], employee_info["group"], strict=False))
 
-  df, rejected = load_and_parse_data(input_path)
+  df, rejected = load_and_parse_data(input_path, week_ending)
   logger.info("Total entries loaded: %d\nOverall date range: %s to %s", len(df), df["Date"].min(), df["Date"].max())
   for entry in rejected:
     logger.warning(

@@ -1,5 +1,9 @@
 # Standard library imports
+from datetime import date
 from typing import TYPE_CHECKING
+
+# Third party imports
+import pytest
 
 # First party imports
 from timeclock_entry_processor import RejectReason, load_and_parse_data
@@ -11,6 +15,7 @@ if TYPE_CHECKING:
 HEADER = 'Store,"Employee Name","In Time","Out Time","Biometric In","Biometric Out","Change History","Time Worked",Manual,Edited,"Entry Type"'
 STORE = "15 - Sweet Fire Tobacco 015"
 EMPLOYEE = "0100001 - JANE DOE"
+WEEK_ENDING = date(2026, 11, 29)  # Monday 11/23 through Sunday 11/29
 
 
 def write_report(path: Path, *rows: tuple[str, str, str]) -> Path:
@@ -59,6 +64,35 @@ def test_missing_out_time_is_kept_even_when_clocked_in_after_the_default_out_tim
   df, rejected = load_and_parse_data(report)
 
   assert len(df) == 1
+  assert rejected == []
+
+
+@pytest.mark.parametrize(
+  ("in_time", "out_time", "kept"),
+  [
+    ("11/23/2026 12:00 AM", "11/23/2026 06:00 AM", True),  # first minute of the week
+    ("11/29/2026 11:59 PM", "11/30/2026 02:00 AM", True),  # last minute of the week; Out may run past it
+    ("11/22/2026 11:59 PM", "11/23/2026 02:00 AM", False),  # previous Sunday
+    ("11/30/2026 12:00 AM", "11/30/2026 06:00 AM", False),  # next Monday
+    ("12/01/2026 02:00 PM", "12/01/2026 08:00 PM", False),  # well-formed but dated in the next week
+  ],
+)
+def test_in_time_must_fall_in_the_given_week(tmp_path: Path, in_time: str, out_time: str, kept: bool):
+  report = write_report(tmp_path / "r.csv", (in_time, out_time, "6.00 Hours"))
+
+  df, rejected = load_and_parse_data(report, week_ending=WEEK_ENDING)
+
+  assert len(df) == (1 if kept else 0)
+  assert [r["reasons"] for r in rejected] == ([] if kept else [[RejectReason.OUTSIDE_WEEK]])
+
+
+def test_without_a_week_ending_entries_from_any_week_are_kept(tmp_path: Path):
+  rows = (NORMAL_SHIFT, ("12/01/2026 02:00 PM", "12/01/2026 08:00 PM", "6.00 Hours"))
+  report = write_report(tmp_path / "r.csv", *rows)
+
+  df, rejected = load_and_parse_data(report)
+
+  assert len(df) == len(rows)
   assert rejected == []
 
 
