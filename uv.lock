@@ -826,7 +826,7 @@ wheels = [
 
 [[package]]
 name = "timeclock-entry-processor"
-version = "2.0.0"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "aeth-ext", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
